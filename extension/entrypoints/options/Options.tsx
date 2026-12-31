@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Loader2, PlugZap } from 'lucide-react';
-import { DEFAULT_SERVER, loadSettings, normalizeBase, ping, saveSettings } from '@/lib/knot';
+import { DEFAULT_SERVER, loadSettings, normalizeBase, resolveServerBase, saveSettings } from '@/lib/knot';
 
 export default function Options() {
   const [base, setBase] = useState('');
@@ -19,8 +19,12 @@ export default function Options() {
     setTesting(true);
     setResult(null);
     try {
-      await ping(normalizeBase(base));
-      setResult({ ok: true, message: '连接成功' });
+      const normalized = normalizeBase(base);
+      const resolved = await resolveServerBase(normalized);
+      setResult({
+        ok: true,
+        message: resolved === normalized ? '连接成功' : `连接成功（已自动定位到 ${resolved}）`,
+      });
     } catch (err) {
       setResult({ ok: false, message: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -51,8 +55,11 @@ export default function Options() {
           onChange={(e) => setBase(e.target.value)}
           placeholder={DEFAULT_SERVER}
           className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/30 dark:border-neutral-700 dark:bg-neutral-900"
-        />
-      </label>
+          />
+          <p className="mt-1.5 text-xs text-neutral-400">
+            端口被占用时会自动顺延；测试连接会从该端口起自动探测后续可用端口。
+          </p>
+        </label>
 
       <div className="mt-4 flex gap-2">
         <button

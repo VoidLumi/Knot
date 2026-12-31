@@ -36,6 +36,8 @@ export default function App() {
   const [data, setData] = useState<TabData | null>(null);
   const [settings, setSettings] = useState<ExtSettings | null>(null);
   const [online, setOnline] = useState<boolean | null>(null);
+  const [onlineError, setOnlineError] = useState('');
+  const [connectedBase, setConnectedBase] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [status, setStatus] = useState<Record<string, 'sending' | 'ok' | 'error'>>({});
@@ -59,9 +61,15 @@ export default function App() {
       setData(res.data);
       setSettings(res.settings);
       try {
-        await send({ type: 'ping' });
+        const ping = await send<{ ok: boolean; error?: string; serverBase?: string }>({
+          type: 'ping',
+        });
+        if (!ping?.ok) throw new Error(ping?.error || '无法连接 Knot，请确认应用已运行且地址正确');
+        setConnectedBase(ping.serverBase ?? '');
+        setOnlineError('');
         setOnline(true);
-      } catch {
+      } catch (err) {
+        setOnlineError(err instanceof Error ? err.message : String(err));
         setOnline(false);
       }
     })();
@@ -139,9 +147,17 @@ export default function App() {
       setErrors(nextErrors);
       // 成功的移出选中，只留失败的便于重试。
       setSelected(new Set(results.filter((r) => !r.ok).map((r) => r.url)));
-      if (results.length && failed === results.length) setOnline(false);
+      if (results.length && failed === results.length) {
+        setOnline(false);
+        const firstErr = results.find((r) => !r.ok)?.error;
+        if (firstErr) setOnlineError(firstErr);
+      } else if (results.some((r) => r.ok)) {
+        setOnline(true);
+        setOnlineError('');
+      }
     } catch {
       setOnline(false);
+      setOnlineError('无法连接 Knot，请确认应用已运行且地址正确');
       setStatus({});
     }
   }
@@ -161,7 +177,7 @@ export default function App() {
         />
         <span className="font-semibold">Knot</span>
         <span className="min-w-0 flex-1 truncate text-xs text-neutral-400">
-          {settings?.serverBase.replace(/^https?:\/\//, '') ?? ''}
+          {(connectedBase || settings?.serverBase)?.replace(/^https?:\/\//, '') ?? ''}
         </span>
         <button
           type="button"
@@ -199,7 +215,7 @@ export default function App() {
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
         {online === false && (
           <div className="mb-2 rounded-lg border border-red-300/60 bg-red-50 px-3 py-2 text-xs text-red-600 dark:border-red-900 dark:bg-red-950/50 dark:text-red-400">
-            无法连接 Knot，请确认应用已运行且地址正确
+            {onlineError || '无法连接 Knot，请确认应用已运行且地址正确'}
           </div>
         )}
         {visible.length === 0 ? (

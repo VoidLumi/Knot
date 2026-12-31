@@ -167,11 +167,16 @@ func createExtBiliTask(req *extCreateRequest) (engine.Task, error) {
 	return createBiliDashTask(p, req.QualityID, req.Format, pageURL, req.Name, hdrs)
 }
 
-// serveAPIPing 连通检测：插件设置页「测试连接」用。
+// serveAPIPing 连通检测：插件设置页「测试连接」与端口自动探测用。
+// service 字段表明响应确实来自 Knot（端口被其他本地服务占用时，
+// 对方也可能返回 HTTP 200，插件需据此识别）。
 func serveAPIPing(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	_ = json.NewEncoder(w).Encode(struct {
+		OK      bool   `json:"ok"`
+		Service string `json:"service"`
+	}{OK: true, Service: "knot"})
 }
 
 // serveExtUpdates 输出 gupdate 更新清单（Edge 自托管 update_url 兜底通道）。

@@ -331,7 +331,7 @@ export function SettingsView() {
           />
           <div className="w-32">
             <Input
-              label="端口"
+              label="起始端口"
               type="number"
               min={1024}
               max={65535}
@@ -342,9 +342,11 @@ export function SettingsView() {
           <p className="text-xs leading-5 text-muted">
             {data.webAccess
               ? webURL
-                ? `手机等设备在浏览器访问 ${webURL} 即可查看、播放与下载已完成的文件；连接为明文 HTTP，请仅在可信网络开启，首次可能需允许系统防火墙`
+                ? `手机等设备在浏览器访问 ${webURL} 即可查看、播放与下载已完成的文件；端口被占用时会自动顺延，以上为实际地址。连接为明文 HTTP，请仅在可信网络开启，首次可能需允许系统防火墙`
                 : "开启后同一网络内的设备（如手机）在浏览器输入本机 IP 与端口即可直接访问"
-              : `关闭时仅本机可访问 http://127.0.0.1:${data.webPort}/，应用内播放不受影响`}
+              : webURL
+                ? `关闭时仅本机可访问 ${webURL}，应用内播放不受影响；端口被占用时会自动顺延，以上为实际地址`
+                : `关闭时仅本机可访问 http://127.0.0.1:${data.webPort}/，应用内播放不受影响`}
           </p>
         </div>
 

@@ -129,7 +129,8 @@ export default defineBackground(() => {
     const state: YouTubeState = { url, ok: false, title: '', duration: 0, qualities: [], error: '' };
     try {
       const settings = await knot.loadSettings();
-      const info = await knot.resolveYouTube(settings.serverBase, url);
+      const serverBase = await knot.resolveServerBase(settings.serverBase);
+      const info = await knot.resolveYouTube(serverBase, url);
       state.ok = true;
       state.title = info.title;
       state.duration = info.duration;
@@ -169,9 +170,16 @@ export default defineBackground(() => {
         // 防盗链 Referer 一律以标签页实时地址为准。
         const pageUrl = await liveTabUrl(msg.tabId, data.pageUrl);
         const results: SendResult[] = [];
+        let serverBase: string;
+        try {
+          serverBase = await knot.resolveServerBase(settings.serverBase);
+        } catch (err) {
+          const error = errMsg(err);
+          return msg.items.map((item) => ({ url: item.url, ok: false, error }));
+        }
         for (const item of msg.items) {
           try {
-            await knot.createOnKnot(settings.serverBase, {
+            await knot.createOnKnot(serverBase, {
               url: item.url,
               name: item.name,
               referer: pageUrl,
@@ -190,8 +198,9 @@ export default defineBackground(() => {
         if (!data.bili) return { ok: false, error: '未获取到 B 站播放信息，请刷新页面后重试' };
         try {
           const settings = await knot.loadSettings();
+          const serverBase = await knot.resolveServerBase(settings.serverBase);
           const pageUrl = await liveTabUrl(msg.tabId, data.pageUrl);
-          await knot.createOnKnot(settings.serverBase, {
+          await knot.createOnKnot(serverBase, {
             bili: data.bili,
             qualityId: msg.qualityId,
             format: msg.format,
@@ -237,7 +246,8 @@ export default defineBackground(() => {
         }
         try {
           const settings = await knot.loadSettings();
-          await knot.createOnKnot(settings.serverBase, {
+          const serverBase = await knot.resolveServerBase(settings.serverBase);
+          await knot.createOnKnot(serverBase, {
             url: msg.url,
             qualityId: msg.qualityId,
             format: msg.format,
@@ -250,8 +260,8 @@ export default defineBackground(() => {
       }
       case 'ping': {
         try {
-          await knot.ping((await knot.loadSettings()).serverBase);
-          return { ok: true };
+          const serverBase = await knot.resolveServerBase((await knot.loadSettings()).serverBase);
+          return { ok: true, serverBase };
         } catch (err) {
           return { ok: false, error: errMsg(err) };
         }
@@ -309,7 +319,8 @@ export default defineBackground(() => {
     const data = await loadTabData(tab.id);
     try {
       const settings = await knot.loadSettings();
-      await knot.createOnKnot(settings.serverBase, {
+      const serverBase = await knot.resolveServerBase(settings.serverBase);
+      await knot.createOnKnot(serverBase, {
         url: target,
         referer: data.pageUrl || info.pageUrl || tab.url || '',
         cookie: await cookieString(target),

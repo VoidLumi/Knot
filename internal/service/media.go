@@ -50,9 +50,45 @@ var (
 
 var thumbMu sync.Mutex // 抽帧串行化：量小且比并发竞态简单
 
+// listenMedia 从 startPort 起逐号向上寻找可用端口并监听。
+// 开启局域网访问时监听 0.0.0.0；Windows 上通配监听可与已有的
+// 127.0.0.1 监听并存，因此先试绑回环 IPv4，避免端口被 WSL 转发等
+// 更具体的监听遮蔽（否则 bind 成功但插件访问 127.0.0.1 会落到别人）。
+func listenMedia(startPort int, access bool) (net.Listener, int, error) {
+	if startPort < 1 || startPort > 65535 {
+		startPort = DefaultWebPort
+	}
+	host := "127.0.0.1"
+	if access {
+		host = "0.0.0.0"
+	}
+	var lastErr error
+	for port := startPort; port <= 65535; port++ {
+		portStr := strconv.Itoa(port)
+		if access {
+			probe, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", portStr))
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			_ = probe.Close()
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort(host, portStr))
+		if err == nil {
+			return ln, port, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("端口 %d 起无可用端口", startPort)
+	}
+	return nil, 0, lastErr
+}
+
 // StartMediaServer 启动媒体服务器，并记录给前端的 base URL。
-// 端口用设置的 webPort（默认 22333，本机与局域网共用）；绑定失败回退
-// 随机端口。默认只绑 127.0.0.1，设置开启局域网访问才绑 0.0.0.0。
+// 端口用设置的 webPort（默认 22333，本机与局域网共用）；被占用时从
+// 该端口起逐号 +1 顺延到下一个可用端口，全部不可用才回退随机端口。
+// 默认只绑 127.0.0.1，设置开启局域网访问才绑 0.0.0.0。
 func StartMediaServer() {
 	port := DefaultWebPort
 	access := false
@@ -61,20 +97,22 @@ func StartMediaServer() {
 		port = v.WebPort
 		access = v.WebAccess
 	}
-	host := "127.0.0.1"
-	if access {
-		host = "0.0.0.0"
+	if port < 1 || port > 65535 {
+		port = DefaultWebPort
 	}
-	ln, err := net.Listen("tcp", host+":"+strconv.Itoa(port))
+	ln, actualPort, err := listenMedia(port, access)
 	if err != nil {
-		log.Printf("监听 %s 失败，回退本机随机端口: %v", host, err)
+		log.Printf("从端口 %d 起未找到可用端口，回退本机随机端口: %v", port, err)
 		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			log.Println("启动媒体服务器失败:", err)
+			return
+		}
+		actualPort = ln.Addr().(*net.TCPAddr).Port
+	} else if actualPort != port {
+		log.Printf("端口 %d 已被占用，媒体服务顺延到 %d", port, actualPort)
 	}
-	if err != nil {
-		log.Println("启动媒体服务器失败:", err)
-		return
-	}
-	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	portStr := strconv.Itoa(actualPort)
 	mediaMu.Lock()
 	mediaLn = ln
 	mediaPort = portStr
