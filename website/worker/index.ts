@@ -19,16 +19,20 @@
  *   /download/latest/info             最新版本信息 JSON(供页面展示版本号)
  *   /update/<文件名>                  按精确文件名代理 release 资产,给 mygo
  *                                     更新器用(manifest/tar.gz/delta,url 均
- *                                     编译期为本域,见 Knot 的 mygo.config.ts)
+ *                                     编译期为本域,见 Knot 的 mygo.config.ts)。
+ *                                     带版本号的归档/delta 直接去对应 tag 的
+ *                                     release 取,历史版本(manifest.previous)
+ *                                     也能取到;manifest 只认最新 release 且短缓存。
  *
  * /download/* 解析失败或找不到目标资产时,降级为 302 跳转 GitHub Releases
  * 页面;/update/* 找不到则 404(更新器语义)。其余请求交给 Workers Assets
  * (静态文件 + SPA fallback)。
  */
 
-const REPO = "besscroft/Knot";
+const REPO = "VoidLumi/Knot";
 const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
 const RELEASE_API = `https://api.github.com/repos/${REPO}/releases/latest`;
+const RELEASE_DOWNLOAD = `https://github.com/${REPO}/releases/download`;
 
 const GH_HEADERS = { "User-Agent": "knot-website-download-proxy" };
 
@@ -42,6 +46,9 @@ interface Env {
 
 // 解析结果两级缓存 10 分钟,减少上游请求
 const CACHE_TTL_MS = 10 * 60 * 1000;
+// 更新器查 manifest 要尽快看到新发布,单独用短缓存;归档/delta 文件名自带
+// 版本号,走直连,不需要解析 release。
+const UPDATE_MANIFEST_TTL_MS = 60 * 1000;
 // Cache API 要求绝对 URL 作为 key,用固定合成地址
 const CACHE_KEY = "https://cache.knot-website.internal/github-release.json";
 
@@ -65,7 +72,12 @@ interface SimpleCache {
 
 declare const caches: { default: SimpleCache };
 
-let memCache: { info: ReleaseInfo; expiresAt: number } | undefined;
+let memCache: { info: ReleaseInfo; fetchedAt: number } | undefined;
+
+/** 仅供测试清空进程内缓存。 */
+export function clearReleaseCache(): void {
+  memCache = undefined;
+}
 
 /** 从 releases/latest 的 302 Location 里取 tag,要求 tag 只含安全字符(要拼进 URL)。 */
 function tagFromLocation(location: string): string | null {
@@ -142,16 +154,18 @@ async function resolveViaApi(): Promise<ReleaseInfo | null> {
   }
 }
 
-async function resolveRelease(): Promise<ReleaseInfo | null> {
-  if (memCache && memCache.expiresAt > Date.now()) {
+async function resolveRelease(maxAgeMs: number = CACHE_TTL_MS): Promise<ReleaseInfo | null> {
+  if (memCache && Date.now() - memCache.fetchedAt < maxAgeMs) {
     return memCache.info;
   }
 
+  // 不同新鲜度要求用不同的缓存 key,避免 10 分钟的下载缓存挡住更新器查新版本。
+  const cacheKey = `${CACHE_KEY}?max-age=${maxAgeMs}`;
   try {
-    const cached = await caches.default.match(CACHE_KEY);
+    const cached = await caches.default.match(cacheKey);
     if (cached) {
       const info = (await cached.json()) as ReleaseInfo;
-      memCache = { info, expiresAt: Date.now() + CACHE_TTL_MS };
+      memCache = { info, fetchedAt: Date.now() };
       return info;
     }
   } catch {
@@ -161,14 +175,14 @@ async function resolveRelease(): Promise<ReleaseInfo | null> {
   for (const resolve of [resolveViaHtml, resolveViaApi]) {
     const info = await resolve();
     if (info) {
-      memCache = { info, expiresAt: Date.now() + CACHE_TTL_MS };
+      memCache = { info, fetchedAt: Date.now() };
       try {
         await caches.default.put(
-          CACHE_KEY,
+          cacheKey,
           new Response(JSON.stringify(info), {
             headers: {
               "Content-Type": "application/json",
-              "Cache-Control": `public, max-age=${CACHE_TTL_MS / 1000}`,
+              "Cache-Control": `public, max-age=${Math.ceil(maxAgeMs / 1000)}`,
             },
           }),
         );
@@ -197,7 +211,10 @@ function fallbackToReleasesPage(): Response {
   return Response.redirect(RELEASES_PAGE, 302);
 }
 
-async function handleDownload(request: Request, pick: (assets: ReleaseAsset[]) => ReleaseAsset | undefined): Promise<Response> {
+async function handleDownload(
+  request: Request,
+  pick: (assets: ReleaseAsset[]) => ReleaseAsset | undefined,
+): Promise<Response> {
   const release = await resolveRelease();
   if (!release) {
     return fallbackToReleasesPage();
@@ -216,23 +233,72 @@ function updateFileNotFound(): Response {
   });
 }
 
-/** 更新器取件:/update/<文件名>,按精确名在最新 release 里找;404 语义,不做页面降级。 */
+function updateReleaseUnavailable(): Response {
+  return new Response(JSON.stringify({ error: "release unavailable" }), {
+    status: 503,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+}
+
+/**
+ * 从更新包文件名推出它所属 release 的 tag:
+ *   归档  knot-<ver>-<target>.tar.gz
+ *   delta knot-<from>-to-<to>-<target>.delta
+ * 其余文件(manifest 等)返回 null。
+ */
+export function updateTagForFile(filename: string): string | null {
+  const delta = /^knot-\d+\.\d+\.\d+-to-(\d+\.\d+\.\d+)-[a-z0-9-]+\.delta$/.exec(filename);
+  if (delta) {
+    return `v${delta[1]}`;
+  }
+  const archive = /^knot-(\d+\.\d+\.\d+)-[a-z0-9-]+\.tar\.gz$/.exec(filename);
+  if (archive) {
+    return `v${archive[1]}`;
+  }
+  return null;
+}
+
+/** 更新器取件:/update/<文件名>,按精确名找资产;404 语义,不做页面降级。 */
 async function handleUpdateFile(request: Request, filename: string): Promise<Response> {
   if (!/^[\w.-]+$/.test(filename)) {
     return updateFileNotFound();
   }
-  const release = await resolveRelease();
-  const asset = release?.assets.find((x) => x.name === filename);
+  // 归档与 delta 文件名自带版本号:直接去对应 tag 的 release 下载,不依赖
+  // 它是不是 latest —— manifest.previous 里的旧版本归档供下一次构建做 delta,
+  // 只有按版本直取才能拿到。
+  const tag = updateTagForFile(filename);
+  if (tag) {
+    return proxyAsset(
+      request,
+      {
+        name: filename,
+        size: 0,
+        browser_download_url: `${RELEASE_DOWNLOAD}/${encodeURIComponent(tag)}/${encodeURIComponent(filename)}`,
+      },
+      300,
+      updateFileNotFound,
+    );
+  }
+  // manifest 等无版本号的文件只认最新 release;变更要及时被检查到,缓存从短。
+  const isManifest = filename.startsWith("update-") && filename.endsWith(".json");
+  const release = await resolveRelease(isManifest ? UPDATE_MANIFEST_TTL_MS : CACHE_TTL_MS);
+  if (!release) {
+    return updateReleaseUnavailable();
+  }
+  const asset = release.assets.find((x) => x.name === filename);
   if (!asset) {
     return updateFileNotFound();
   }
-  // manifest 变更要及时被检查到,缓存从短
-  const isManifest = filename.startsWith("update-") && filename.endsWith(".json");
   return proxyAsset(request, asset, isManifest ? 60 : 300, updateFileNotFound);
 }
 
 /** 把 release 资产流式代理回客户端;onFail 是上游失败时的降级响应。 */
-async function proxyAsset(request: Request, asset: ReleaseAsset, cacheTtl: number, onFail: () => Response): Promise<Response> {
+async function proxyAsset(
+  request: Request,
+  asset: ReleaseAsset,
+  cacheTtl: number,
+  onFail: () => Response,
+): Promise<Response> {
   // 透传 Range,让下载工具可以断点续传
   const headers: Record<string, string> = { "User-Agent": "knot-website-download-proxy" };
   const range = request.headers.get("Range");

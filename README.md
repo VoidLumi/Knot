@@ -9,6 +9,7 @@
 - **YouTube 视频下载**：基于 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 实现，粘贴链接或应用内浏览到视频页即可选画质下载（含高帧率标注、仅提取音频）；解析/下载/合流全由 yt-dlp 完成，断点续传走 .part；yt-dlp 缺失时自动下载对应平台构建并校验（仅首次），也可在设置中手动指定路径
 - **格式选择与转换**（参考 Downbit）：下载时「保存为」可选 MP4/MKV/MOV/WebM 或提取音频为 M4A/MP3/Opus/FLAC/WAV；容器转换与音频提取均为 FFmpeg 流拷贝，速度极快；FFmpeg 缺失时自动下载对应平台构建并校验（仅首次），也可在设置中手动指定路径；设置里可配置视频/音频默认格式
 - 下载队列：并发上限可配、暂停/继续/删除、任务栏进度
+- **应用内自动更新**：启动约 10 秒后自动检查、之后每日一次；有新版本弹窗展示更新说明，可一键下载（并行分片）、验签、安装并重启；更新包与清单经官网 Worker 代理分发（`https://knot.zzzvoid.com/update/`），设置页「关于」与托盘菜单可手动检查
 - **应用内浏览 + 资源嗅探**：浏览时侧栏保留，站点由无边框子窗口呈现在内容区，右上角浮出嗅探面板（自动收集 fetch/XHR 与 DOM 资源，勾选下载）；下载自动携带站点的 Referer/Cookie/UA 规避防盗链；网页触发的下载自动转入下载器；侧栏「浏览中」状态条或嗅探面板均可退出浏览
 - **浏览器插件**（`extension/`，基于 [WXT](https://wxt.dev/)）：在日常浏览器里嗅探网页资源（HLS/视频/音频/文档/图片，webRequest 观察），弹窗勾选或右键一键交给 Knot 下载，自动携带页面 Cookie/Referer；B 站视频页支持清晰度选择 + DASH 双流合流（与应用内一致）
 - **下载代理**：支持 http/https/socks5，留空跟随系统/环境代理（仅作用于下载器；内置浏览始终走系统代理——webview 代理由 mygo/平台决定）
@@ -52,6 +53,30 @@ bun run build -- -platform darwin/universal              # .app + DMG（需在 m
 ```
 
 无 cgo，可在任意平台交叉编译；macOS 的签名/公证/DMG 需在 macOS 上进行（CI 已配置双平台矩阵）。
+
+## 发布与自动更新
+
+版本号唯一真源是 `mygo.config.ts` 的 `version`，tag 必须与之对应；应用内更新说明与
+GitHub Release 正文都取自 `CHANGELOG.md` 的 `## <version>` 小节，**发版前必须先补该小节**。
+
+```sh
+# 1. 写 CHANGELOG.md 的 `## x.y.z` 小节并提交代码改动
+# 2. 发布（校验 CHANGELOG、同步 version、提交、打 tag、推送；--dry-run 只校验）
+bun run release 0.2.2
+```
+
+推送 `v*` tag 后，`.github/workflows/build.yml` 会自动：
+
+1. `preflight`：校验 tag 与 `mygo.config.ts` 版本一致、CHANGELOG 有对应小节，并跑 Go / Worker 单测；
+2. `build`：Windows（amd64/arm64）与 macOS（universal）构建，用仓库 Secret `MYGO_UPDATER_PRIVATE_KEY` 签名，产出安装包、`knot-<ver>-<target>.tar.gz`、`update-<target>.json` 与 delta（tag 构建缺任何更新产物直接失败）；
+3. `release`：发布前校验清单版本/大小/URL/签名与安装包齐全，把资产发布为 GitHub Release（latest）；
+4. `verify`：轮询官网更新源 `/update/update-<target>.json`，下载各平台更新包与 delta 并校验大小和 Ed25519 签名。
+
+`workflow_dispatch` 手动触发只构建 artifacts 供检查，不发布。更新签名私钥保存在本机
+`%AppData%\mygo\update-keys\mygo-update.key`（与 `updates.publicKey` 配对），丢失后已安装的
+应用将无法再接受新版本，务必妥善备份。官网 Worker 代码在 `website/`，改动后需
+`cd website && bun run build && bunx wrangler deploy` 部署；本地可随时运行
+`go run ./scripts/verify-update -version 0.2.2 -key <updates.publicKey>` 校验线上更新源。
 
 ## 浏览器插件
 

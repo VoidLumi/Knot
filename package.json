@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "mygo dev",
     "build": "bun run sync:ext && mygo build",
+    "release": "bun scripts/release.mjs",
     "generate": "mygo generate",
     "dev:web": "cd frontend && bun run dev",
     "build:web": "cd frontend && bun run build",

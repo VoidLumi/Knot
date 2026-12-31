@@ -5,11 +5,16 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-# 通过 tag（v*）触发：双平台矩阵构建 Windows exe + NSIS 安装包、macOS .app + DMG，
-# 再由 release job 汇总发布到 GitHub Release。版本号从 tag 注入 mygo.config.ts
-# （tag 是唯一真源，安装包/DMG 的文件名随之对齐）。workflow_dispatch 手动触发时
-# 只构建出 artifacts 供检查，不发布。
-# 签名/公证需要证书与密钥，配置好 secrets 后自动启用。
+# 发布流程（tag 触发发布；版本号唯一真源是 mygo.config.ts，tag 必须与之一致）：
+#   preflight 校验 tag/version/CHANGELOG 并跑单测
+#   → build 双平台矩阵（Windows amd64/arm64、macOS universal）构建，用
+#     MYGO_UPDATER_PRIVATE_KEY 签名产出更新包 tar.gz、update-*.json、delta；
+#     tag 构建缺任何更新产物直接失败，不再静默发布半成品
+#   → release 校验更新产物完整（版本、大小、URL、签名、安装包）后发布
+#     GitHub Release（latest，更新说明取 CHANGELOG 小节）
+#   → verify 轮询官网 Worker 的 /update/ 清单，下载更新包并校验大小与签名，
+#     确认线上自动更新链路真的可用
+# workflow_dispatch 手动触发只构建 artifacts 供检查，不发布。
 permissions:
   contents: read
 
@@ -18,7 +23,53 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate version and release notes
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          CONFIG_VERSION=$(sed -n 's/^[[:space:]]*version: "\([^"]*\)".*/\1/p' mygo.config.ts | head -1)
+          if [ -z "$CONFIG_VERSION" ]; then
+            echo "::error::无法从 mygo.config.ts 读取 version"
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if [ "$TAG_VERSION" != "$CONFIG_VERSION" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} 与 mygo.config.ts 的 version \"${CONFIG_VERSION}\" 不一致；先改版本号并提交，再打对应 tag"
+              exit 1
+            fi
+          fi
+          if ! grep -qE "^## \[?${CONFIG_VERSION}\]?([[:space:]]|$)" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md 缺少 ## ${CONFIG_VERSION} 小节（应用内更新说明取自这里）"
+            exit 1
+          fi
+          echo "version=${CONFIG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "发布版本: ${CONFIG_VERSION} (ref=${GITHUB_REF_TYPE} ${GITHUB_REF_NAME})"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Go tests
+        run: go test ./internal/...
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Website Worker tests
+        run: cd website && bun test worker/index.test.ts
+
   build:
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -55,17 +106,6 @@ jobs:
         if: runner.os == 'Windows'
         run: choco install nsis -y --no-progress
 
-      # v0.2.0 → version: "0.2.0"。sed -i.bak 是 GNU/BSD sed（Windows/macOS
-      # runner）通吃的可移植写法。
-      - name: Set version from tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          sed -i.bak "s/version: \".*\"/version: \"${VERSION}\"/" mygo.config.ts
-          rm mygo.config.ts.bak
-          grep 'version:' mygo.config.ts
-
       - name: Build
         shell: bash
         env:
@@ -75,25 +115,31 @@ jobs:
       # Windows：安装包直接上传，便携版 exe 压成 zip（runner 自带 7z）。
       # 同时收集更新器产物：签名更新包 tar.gz、分平台 manifest、delta 增量
       # （mygo build 产出，官网 Worker 按文件名代理给应用内更新器）。
-      # 产物缺失（如 Secrets 未配 MYGO_UPDATER_PRIVATE_KEY）只警告不阻断，
-      # 照常发布安装包。
+      # tag 构建缺更新产物直接失败，避免再发出没有更新源的 Release；
+      # workflow_dispatch 只警告，方便无 secret 的 fork 做构建检查。
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          IS_TAG: ${{ github.ref_type == 'tag' && '1' || '0' }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
           mkdir -p release
           for arch in amd64 arm64; do
             7z a "release/knot-${VERSION}-windows-${arch}-portable.zip" "build/windows-${arch}/Knot.exe" > /dev/null
             cp build/windows-${arch}/knot-setup-*-"${arch}".exe release/
-            if [ -f "build/windows-${arch}/update-windows-${arch}.json" ]; then
-              # tar.gz 按 mygo.config.ts 的版本命名（tag 构建时 sed 已同步），用 glob
-              # 匹配：workflow_dispatch 会跳过版本注入，ref 名是 main，对不上。
-              cp build/windows-${arch}/knot-*"-windows-${arch}.tar.gz" release/
-              cp "build/windows-${arch}/update-windows-${arch}.json" release/
-              cp build/windows-${arch}/knot-*"-to-${VERSION}-windows-${arch}.delta" release/ 2>/dev/null || true
+            manifest="build/windows-${arch}/update-windows-${arch}.json"
+            archive="build/windows-${arch}/knot-${VERSION}-windows-${arch}.tar.gz"
+            if [ -f "$manifest" ] && [ -f "$archive" ]; then
+              cp "$archive" release/
+              cp "$manifest" release/
+              cp build/windows-${arch}/knot-*-to-"${VERSION}"-windows-${arch}.delta release/ 2>/dev/null || true
+            elif [ "$IS_TAG" = "1" ]; then
+              echo "::error::tag 构建缺少更新器产物 update-windows-${arch}.json 或 $(basename "$archive")（检查 MYGO_UPDATER_PRIVATE_KEY 是否已配置且与 updates.publicKey 配对）"
+              exit 1
             else
-              echo "::warning::未找到更新器产物 update-windows-${arch}.json（Secrets 未配置 MYGO_UPDATER_PRIVATE_KEY？）本次只发布安装包"
+              echo "::warning::未找到更新器产物 update-windows-${arch}.json（Secrets 未配置 MYGO_UPDATER_PRIVATE_KEY？）本次只构建安装包"
             fi
           done
           ls -la release
@@ -102,22 +148,30 @@ jobs:
       - name: Package (macOS)
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          IS_TAG: ${{ github.ref_type == 'tag' && '1' || '0' }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
           mkdir -p release
           DMG=$(find build -name '*.dmg' | head -1)
           if [ -z "$DMG" ]; then
-            echo "未找到 DMG"
+            echo "::error::未找到 DMG"
             exit 1
           fi
           cp "$DMG" release/
           ditto -c -k --sequesterRsrc --keepParent build/darwin-universal/Knot.app "release/knot-${VERSION}-macos-universal.zip"
-          if [ -f "build/darwin-universal/update-darwin-universal.json" ]; then
-            cp build/darwin-universal/knot-*"-darwin-universal.tar.gz" release/
-            cp "build/darwin-universal/update-darwin-universal.json" release/
-            cp build/darwin-universal/knot-*"-to-${VERSION}-darwin-universal.delta" release/ 2>/dev/null || true
+          manifest="build/darwin-universal/update-darwin-universal.json"
+          archive="build/darwin-universal/knot-${VERSION}-darwin-universal.tar.gz"
+          if [ -f "$manifest" ] && [ -f "$archive" ]; then
+            cp "$archive" release/
+            cp "$manifest" release/
+            cp build/darwin-universal/knot-*-to-"${VERSION}"-darwin-universal.delta release/ 2>/dev/null || true
+          elif [ "$IS_TAG" = "1" ]; then
+            echo "::error::tag 构建缺少更新器产物 update-darwin-universal.json 或 $(basename "$archive")（检查 MYGO_UPDATER_PRIVATE_KEY 是否已配置且与 updates.publicKey 配对）"
+            exit 1
           else
-            echo "::warning::未找到更新器产物 update-darwin-universal.json（Secrets 未配置 MYGO_UPDATER_PRIVATE_KEY？）本次只发布安装包"
+            echo "::warning::未找到更新器产物 update-darwin-universal.json（Secrets 未配置 MYGO_UPDATER_PRIVATE_KEY？）本次只构建安装包"
           fi
           ls -la release
 
@@ -129,12 +183,14 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [preflight, build]
     if: startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           pattern: knot-*
@@ -148,15 +204,130 @@ jobs:
           find dist -type f -exec cp {} assets/ \;
           ls -la assets
 
+      # 发布前硬校验：更新清单/更新包/安装包必须齐全且自洽，否则不发布。
+      - name: Verify update artifacts
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          version = os.environ["VERSION"]
+          feed = "https://knot.zzzvoid.com/update/"
+          errors = []
+
+          required = [
+              f"knot-setup-{version}-amd64.exe",
+              f"knot-setup-{version}-arm64.exe",
+              f"knot-{version}-windows-amd64-portable.zip",
+              f"knot-{version}-windows-arm64-portable.zip",
+              f"knot-{version}-macos-universal.zip",
+          ]
+          for name in required:
+              if not os.path.isfile(f"assets/{name}"):
+                  errors.append(f"缺少发布资产 {name}")
+          if not any(f.endswith(".dmg") for f in os.listdir("assets")):
+              errors.append("缺少 macOS .dmg 安装包")
+
+          for target in ["windows-amd64", "windows-arm64", "darwin-universal"]:
+              path = f"assets/update-{target}.json"
+              if not os.path.isfile(path):
+                  errors.append(f"缺少更新清单 update-{target}.json")
+                  continue
+              with open(path, encoding="utf-8") as f:
+                  m = json.load(f)
+              if m.get("version") != version:
+                  errors.append(f"update-{target}.json 的 version={m.get('version')!r}，应为 {version!r}")
+              if not m.get("signature"):
+                  errors.append(f"update-{target}.json 缺少更新包签名")
+              if not str(m.get("notes", "")).strip():
+                  errors.append(f"update-{target}.json 缺少更新说明（CHANGELOG 小节为空？）")
+              url = m.get("url", "")
+              if not url.startswith(feed):
+                  errors.append(f"update-{target}.json 的 url 未指向官网更新源: {url!r}")
+                  continue
+              archive = url[len(feed):]
+              apath = f"assets/{archive}"
+              if not os.path.isfile(apath):
+                  errors.append(f"update-{target}.json 引用的更新包不存在: {archive}")
+              elif os.path.getsize(apath) != m.get("size"):
+                  errors.append(f"{archive} 大小 {os.path.getsize(apath)} 与清单 size {m.get('size')} 不一致")
+              for d in m.get("deltas", []):
+                  durl = d.get("url", "")
+                  if not durl.startswith(feed):
+                      errors.append(f"update-{target}.json 的 delta url 未指向官网更新源: {durl!r}")
+                      continue
+                  dname = durl[len(feed):]
+                  dpath = f"assets/{dname}"
+                  if not os.path.isfile(dpath):
+                      errors.append(f"delta 引用的文件不存在: {dname}")
+                  elif os.path.getsize(dpath) != d.get("size"):
+                      errors.append(f"{dname} 大小与清单不一致")
+                  if not d.get("signature"):
+                      errors.append(f"{dname} 缺少签名")
+
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print(f"更新产物校验通过: v{version}")
+          PY
+
       - name: Generate checksums
         working-directory: assets
         run: |
           find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -exec sha256sum {} + > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      # GitHub Release 的正文与应用内更新弹窗共用 CHANGELOG 同一小节。
+      - name: Extract release notes
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          version = os.environ["VERSION"]
+          text = open("CHANGELOG.md", encoding="utf-8").read().replace("\r\n", "\n")
+          m = re.search(rf"^## \[?{re.escape(version)}\]?[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              raise SystemExit(f"CHANGELOG.md 缺少 {version} 的更新说明")
+          notes = m.group(1).strip() + "\n"
+          open("release-body.md", "w", encoding="utf-8").write(notes)
+          print(notes)
+          PY
+
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: Knot ${{ github.ref_name }}
+          body_path: release-body.md
+          make_latest: true
+          fail_on_unmatched_files: true
           files: assets/*
-          generate_release_notes: true
+
+  # 发布后端到端校验线上更新源：轮询官网 Worker 的 manifest，下载各平台更新包
+  # 与 delta，校验大小和 Ed25519 签名。Worker 缓存刷新可能需要几分钟。
+  verify:
+    needs: [preflight, release]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Verify live update feed
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          KEY=$(sed -n 's/.*publicKey: "\([^"]*\)".*/\1/p' mygo.config.ts)
+          if [ -z "$KEY" ]; then
+            echo "::error::无法从 mygo.config.ts 读取 updates.publicKey"
+            exit 1
+          fi
+          go run ./scripts/verify-update -version "$VERSION" -key "$KEY" -wait 15m
