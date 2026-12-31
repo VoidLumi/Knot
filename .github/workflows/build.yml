@@ -129,7 +129,7 @@ jobs:
           for arch in amd64 arm64; do
             # 在 exe 所在目录里打包,zip 根目录直接是 Knot.exe(旧写法会把
             # build/windows-<arch>/ 整段路径打进压缩包,解压后多一层目录)。
-            ( cd "build/windows-${arch}" && 7z a "../../../release/knot-${VERSION}-windows-${arch}-portable.zip" Knot.exe > /dev/null )
+            ( cd "build/windows-${arch}" && 7z a "../../release/knot-${VERSION}-windows-${arch}-portable.zip" Knot.exe > /dev/null )
             cp build/windows-${arch}/knot-setup-*-"${arch}".exe release/
             manifest="build/windows-${arch}/update-windows-${arch}.json"
             archive="build/windows-${arch}/knot-${VERSION}-windows-${arch}.tar.gz"
